@@ -3,12 +3,21 @@ import warnings
 from inspect import signature
 from typing import List, Optional, Tuple, Union
 
+import numpy as np
 import torch
 from accelerate import Accelerator, DistributedType
 from loguru import logger as eval_logger
 from PIL import Image
 from tqdm import tqdm
-from transformers import AutoProcessor, AutoTokenizer
+from transformers import AutoModelForImageTextToText, AutoProcessor, AutoTokenizer
+
+try:
+    from moviepy import VideoFileClip
+except ImportError:  # pragma: no cover - optional dependency
+    try:
+        from moviepy.video.io.VideoFileClip import VideoFileClip
+    except ImportError:  # pragma: no cover - optional dependency
+        VideoFileClip = None
 
 try:
     from transformers import Gemma4ForConditionalGeneration
@@ -19,12 +28,19 @@ from lmms_eval import utils
 from lmms_eval.api.instance import Instance
 from lmms_eval.api.model import lmms
 from lmms_eval.api.registry import register_model
+from lmms_eval.models.model_utils.audio_processing import downsample_audio, split_audio
+from lmms_eval.models.model_utils.load_video import read_video
 
 warnings.simplefilter("ignore", category=DeprecationWarning)
 warnings.filterwarnings("ignore")
 
 DEFAULT_MIN_PIXELS = 256 * 28 * 28
 DEFAULT_MAX_PIXELS = 1605632
+DEFAULT_AUDIO_SAMPLE_RATE = 16000
+DEFAULT_AUDIO_CHUNK_SAMPLES = 30 * DEFAULT_AUDIO_SAMPLE_RATE
+AUDIO_EXTENSIONS = (".wav", ".mp3", ".flac", ".ogg", ".m4a", ".aac", ".opus")
+IMAGE_EXTENSIONS = (".jpg", ".jpeg", ".png", ".gif", ".bmp", ".tiff", ".webp")
+VIDEO_EXTENSIONS = (".mp4", ".avi", ".mov", ".mkv", ".webm", ".flv", ".wmv")
 
 
 @register_model("gemma4")
@@ -47,6 +63,9 @@ class Gemma4(lmms):
         attn_implementation: Optional[str] = None,
         min_pixels: int = DEFAULT_MIN_PIXELS,
         max_pixels: int = DEFAULT_MAX_PIXELS,
+        max_num_frames: int = 32,
+        video_fps: Optional[float] = 1.0,
+        include_video_audio: bool = True,
         system_prompt: Optional[str] = "You are a helpful assistant.",
         enable_thinking: bool = False,
         **kwargs,
@@ -71,9 +90,7 @@ class Gemma4(lmms):
         if attn_implementation is not None:
             model_kwargs["attn_implementation"] = attn_implementation
 
-        if Gemma4ForConditionalGeneration is None:
-            raise ImportError("Gemma4ForConditionalGeneration requires a transformers version with Gemma 4 support.")
-        self._model = Gemma4ForConditionalGeneration.from_pretrained(pretrained, **model_kwargs).eval()
+        self._model = self._load_model(pretrained, **model_kwargs).eval()
         self._tokenizer = AutoTokenizer.from_pretrained(pretrained, trust_remote_code=trust_remote_code)
         self.processor = AutoProcessor.from_pretrained(pretrained, max_pixels=max_pixels, min_pixels=min_pixels)
 
@@ -84,6 +101,9 @@ class Gemma4(lmms):
         self.enable_thinking = enable_thinking if isinstance(enable_thinking, bool) else str(enable_thinking).lower() == "true"
         self.max_pixels = max_pixels
         self.min_pixels = min_pixels
+        self.max_num_frames = int(max_num_frames)
+        self.video_fps = None if video_fps is None else float(video_fps)
+        self.include_video_audio = include_video_audio if isinstance(include_video_audio, bool) else str(include_video_audio).lower() == "true"
 
         if accelerator.num_processes > 1:
             assert accelerator.distributed_type in [
@@ -105,6 +125,14 @@ class Gemma4(lmms):
             self._rank = 0
             self._world_size = 1
         self.model.eval()
+
+    def _load_model(self, pretrained: str, **model_kwargs):
+        if Gemma4ForConditionalGeneration is not None:
+            return Gemma4ForConditionalGeneration.from_pretrained(pretrained, **model_kwargs)
+        try:
+            return AutoModelForImageTextToText.from_pretrained(pretrained, **model_kwargs)
+        except Exception as exc:
+            raise ImportError("Gemma 4 requires a transformers version with Gemma 4 support.") from exc
 
     @property
     def config(self):
@@ -163,6 +191,138 @@ class Gemma4(lmms):
             return image.convert("RGB")
         return image
 
+    def _audio_sample_rate(self) -> int:
+        feature_extractor = getattr(self.processor, "feature_extractor", None)
+        return int(getattr(feature_extractor, "sampling_rate", DEFAULT_AUDIO_SAMPLE_RATE))
+
+    def _audio_chunk_samples(self) -> int:
+        feature_extractor = getattr(self.processor, "feature_extractor", None)
+        return int(getattr(feature_extractor, "n_samples", DEFAULT_AUDIO_CHUNK_SAMPLES))
+
+    def _decode_audio(self, audio_obj) -> dict:
+        if isinstance(audio_obj, dict) and "array" in audio_obj and "sampling_rate" in audio_obj:
+            return audio_obj
+        if hasattr(audio_obj, "get_all_samples"):
+            decoded = audio_obj.get_all_samples()
+            return {"array": self._extract_audio_array(decoded), "sampling_rate": self._extract_sampling_rate(decoded, audio_obj)}
+        if hasattr(audio_obj, "array") and hasattr(audio_obj, "sampling_rate"):
+            return {"array": audio_obj.array, "sampling_rate": audio_obj.sampling_rate}
+        raise ValueError(f"Unknown audio type: {type(audio_obj)}")
+
+    @staticmethod
+    def _extract_audio_array(decoded_audio):
+        if hasattr(decoded_audio, "samples"):
+            audio_array = decoded_audio.samples
+        elif hasattr(decoded_audio, "array"):
+            audio_array = decoded_audio.array
+        elif hasattr(decoded_audio, "data"):
+            audio_array = decoded_audio.data
+        else:
+            audio_array = decoded_audio
+
+        if hasattr(audio_array, "detach"):
+            return audio_array.detach().cpu().numpy()
+        if hasattr(audio_array, "cpu") and hasattr(audio_array, "numpy"):
+            return audio_array.cpu().numpy()
+        return audio_array
+
+    @staticmethod
+    def _extract_sampling_rate(decoded_audio, audio_obj) -> int:
+        if hasattr(decoded_audio, "sample_rate"):
+            return int(decoded_audio.sample_rate)
+        if hasattr(decoded_audio, "sampling_rate"):
+            return int(decoded_audio.sampling_rate)
+        if hasattr(audio_obj, "metadata") and audio_obj.metadata:
+            metadata = audio_obj.metadata
+            if hasattr(metadata, "sample_rate"):
+                return int(metadata.sample_rate)
+            if isinstance(metadata, dict) and "sample_rate" in metadata:
+                return int(metadata["sample_rate"])
+        if hasattr(audio_obj, "_desired_sample_rate") and audio_obj._desired_sample_rate:
+            return int(audio_obj._desired_sample_rate)
+        return DEFAULT_AUDIO_SAMPLE_RATE
+
+    @staticmethod
+    def _normalize_audio_array(audio_array) -> np.ndarray:
+        audio = np.asarray(audio_array)
+        if audio.ndim == 2:
+            axis = 0 if audio.shape[0] <= audio.shape[1] else 1
+            audio = np.mean(audio, axis=axis)
+        elif audio.ndim > 2:
+            audio = audio.mean(axis=tuple(range(audio.ndim - 1)))
+        return audio.astype(np.float32)
+
+    def _prepare_audio_chunks(self, audio_obj) -> list[np.ndarray]:
+        audio_dict = self._decode_audio(audio_obj)
+        audio = self._normalize_audio_array(audio_dict["array"])
+        source_rate = int(audio_dict.get("sampling_rate") or DEFAULT_AUDIO_SAMPLE_RATE)
+        target_rate = self._audio_sample_rate()
+        if source_rate != target_rate:
+            audio = downsample_audio(audio, source_rate, target_rate).astype(np.float32)
+        return split_audio(audio, self._audio_chunk_samples())
+
+    @staticmethod
+    def _is_audio(value) -> bool:
+        return (isinstance(value, dict) and "array" in value and "sampling_rate" in value) or type(value).__name__ == "AudioDecoder"
+
+    @staticmethod
+    def _is_audio_path(value) -> bool:
+        return isinstance(value, str) and value.lower().endswith(AUDIO_EXTENSIONS)
+
+    @staticmethod
+    def _is_image_path(value) -> bool:
+        return isinstance(value, str) and value.lower().endswith(IMAGE_EXTENSIONS)
+
+    @staticmethod
+    def _is_video_path(value) -> bool:
+        return isinstance(value, str) and value.lower().endswith(VIDEO_EXTENSIONS)
+
+    def _prepare_video_frames(self, video_path: str) -> list[Image.Image]:
+        frames = read_video(
+            video_path,
+            num_frm=self.max_num_frames,
+            fps=self.video_fps,
+            force_include_last_frame=True,
+        )
+        return [self._normalize_image(Image.fromarray(frame)) for frame in frames]
+
+    def _prepare_video_audio_chunks(self, video_path: str) -> list[np.ndarray]:
+        if not self.include_video_audio:
+            return []
+        if VideoFileClip is None:
+            eval_logger.warning("moviepy is not installed; Gemma video inputs will use sampled frames without audio.")
+            return []
+
+        try:
+            clip = VideoFileClip(video_path)
+            try:
+                if clip.audio is None:
+                    return []
+                target_rate = self._audio_sample_rate()
+                audio = clip.audio.to_soundarray(fps=target_rate)
+            finally:
+                clip.close()
+        except Exception as exc:
+            eval_logger.warning(f"Failed to extract audio from video {video_path}: {exc}")
+            return []
+
+        audio = self._normalize_audio_array(audio)
+        return split_audio(audio, self._audio_chunk_samples())
+
+    def _append_video_content(self, content: list[dict], video_path: str) -> None:
+        # Gemma handles video as sampled image frames plus optional audio clips.
+        for frame in self._prepare_video_frames(video_path):
+            content.append(
+                {
+                    "type": "image",
+                    "image": frame,
+                    "max_pixels": self.max_pixels,
+                    "min_pixels": self.min_pixels,
+                }
+            )
+        for audio_chunk in self._prepare_video_audio_chunks(video_path):
+            content.append({"type": "audio", "audio": audio_chunk})
+
     @staticmethod
     def _strip_thinking(text: str) -> str:
         text = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL).strip()
@@ -209,7 +369,14 @@ class Gemma4(lmms):
                                 "min_pixels": self.min_pixels,
                             }
                         )
-                    elif isinstance(visual, str):
+                    elif self._is_audio(visual):
+                        for audio_chunk in self._prepare_audio_chunks(visual):
+                            content.append({"type": "audio", "audio": audio_chunk})
+                    elif self._is_audio_path(visual):
+                        content.append({"type": "audio", "audio": visual})
+                    elif self._is_video_path(visual):
+                        self._append_video_content(content, visual)
+                    elif self._is_image_path(visual) or isinstance(visual, str):
                         content.append(
                             {
                                 "type": "image",
